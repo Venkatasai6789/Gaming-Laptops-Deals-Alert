@@ -22,6 +22,7 @@ import json
 import time
 import logging
 import requests
+from curl_cffi import requests as curl_requests
 import schedule
 import hmac
 import sys
@@ -288,7 +289,7 @@ def scrape_table_meta(country: str) -> tuple[int, str]:
     if not url:
         return None, None
     try:
-        r = requests.get(url, headers=HEADERS, timeout=15)
+        r = curl_requests.get(url, headers=HEADERS, impersonate="chrome", timeout=15)
         if r.status_code == 200:
             html_text = r.text
             table_match = re.search(r'\"table_id\":\"(\d+)\"', html_text)
@@ -311,7 +312,7 @@ def scrape_deals(country: str, table_id: int) -> list[dict]:
         "target_action": "get-all-data"
     }
     try:
-        r = requests.get(ajax_url, params=params, headers=HEADERS, timeout=20)
+        r = curl_requests.get(ajax_url, params=params, headers=HEADERS, impersonate="chrome", timeout=20)
         if r.status_code == 200:
             raw_data = r.json()
             deals = []
