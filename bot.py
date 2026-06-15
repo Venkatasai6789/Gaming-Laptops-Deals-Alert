@@ -1790,7 +1790,7 @@ def run_monitoring():
         # Save notified deals cache ordered list (last 500)
         with CONFIG_LOCK:
             CONFIG["notified_deals"] = list(notified.keys())[-500:]
-            save_config()
+        save_config()
             
     finally:
         SCRAPER_RUNNING_LOCK.release()
