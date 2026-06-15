@@ -1867,8 +1867,9 @@ if __name__ == "__main__":
     # Start dynamic metadata refresh daemon
     start_dynamic_metadata_loop()
     
-    # 2. Run first check on startup
-    run_monitoring()
+    # 2. Run first check on startup in a background thread
+    import threading
+    threading.Thread(target=run_monitoring, daemon=True).start()
     
     # Start scheduler daemon
     start_scheduler()
