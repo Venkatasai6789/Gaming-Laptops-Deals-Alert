@@ -58,6 +58,8 @@ CONFIG = {}
 CONFIG_LOCK = threading.Lock()
 SCRAPER_RUNNING_LOCK = threading.Lock()
 CONFIG_MESSAGE_ID = None
+CONFIG_SYNCED_WITH_TELEGRAM = False
+
 
 DEFAULT_CONFIG = {
     "whatsapp_number": "+91XXXXXXXXXX",
@@ -124,7 +126,7 @@ def load_env_file():
 
 def load_config():
     """Load config from config.json, merge with defaults, prioritize env vars. Thread-safe."""
-    global CONFIG, CONFIG_MESSAGE_ID
+    global CONFIG, CONFIG_MESSAGE_ID, CONFIG_SYNCED_WITH_TELEGRAM
     load_env_file()
     
     loaded_config = {}
@@ -193,13 +195,24 @@ def load_config():
                                 log.info(f"Loaded config from Telegram pinned message (ID: {CONFIG_MESSAGE_ID}).")
                             except Exception as ex:
                                 log.error(f"Error parsing JSON from Telegram pinned message: {ex}")
+                    else:
+                        log.info("No pinned configuration message found in Telegram chat. A new one will be created on next save.")
+                    CONFIG_SYNCED_WITH_TELEGRAM = True
+                else:
+                    log.error(f"Telegram getChat API returned failure: {res}")
+            else:
+                log.error(f"Telegram getChat API returned non-200 code: {r.status_code} ({r.text})")
         except Exception as e:
             log.error(f"Error fetching Telegram pinned message: {e}")
+    else:
+        # If Telegram is not configured, we are synced by default
+        CONFIG_SYNCED_WITH_TELEGRAM = True
+
 
 
 def save_config():
     """Save config.json back to disk without exposing sensitive keys. Thread-safe."""
-    global CONFIG_MESSAGE_ID
+    global CONFIG_MESSAGE_ID, CONFIG_SYNCED_WITH_TELEGRAM
     try:
         clean_config = {}
         with CONFIG_LOCK:
@@ -223,6 +236,48 @@ def save_config():
             json.dump(clean_config, f, indent=2)
         log.info("Configuration saved successfully (sensitive keys excluded).")
         
+        # Check if we are synced with Telegram config state
+        if not CONFIG_SYNCED_WITH_TELEGRAM:
+            log.warning("Not synced with Telegram config yet. Attempting to fetch pinned config before saving...")
+            token = CONFIG.get("telegram_token")
+            chat_id = CONFIG.get("telegram_chat_id")
+            if token and chat_id and "YOUR_TELEGRAM" not in str(token) and "YOUR_TELEGRAM" not in str(chat_id):
+                try:
+                    url = f"https://api.telegram.org/bot{token}/getChat?chat_id={chat_id}"
+                    r = requests.get(url, timeout=10)
+                    if r.status_code == 200:
+                        res = r.json()
+                        if res.get("ok"):
+                            pinned = res.get("result", {}).get("pinned_message")
+                            if pinned:
+                                text = pinned.get("text") or ""
+                                if text.startswith("⚙️ [BOTCONFIG_STATE]"):
+                                    json_str = text.replace("⚙️ [BOTCONFIG_STATE]", "").strip()
+                                    try:
+                                        pinned_config = json.loads(json_str)
+                                        with CONFIG_LOCK:
+                                            # Merge pinned config keys if they are not already in CONFIG
+                                            for k, v in pinned_config.items():
+                                                if k not in CONFIG:
+                                                    CONFIG[k] = v
+                                                    clean_config[k] = v
+                                        CONFIG_MESSAGE_ID = pinned.get("message_id")
+                                        log.info(f"Dynamically recovered config from Telegram pinned message (ID: {CONFIG_MESSAGE_ID}).")
+                                    except Exception as ex:
+                                        log.error(f"Error parsing JSON from Telegram pinned message: {ex}")
+                            CONFIG_SYNCED_WITH_TELEGRAM = True
+                        else:
+                            log.warning("getChat API failed. Postponing save to Telegram to prevent config loss.")
+                            return
+                    else:
+                        log.warning(f"getChat API returned {r.status_code}. Postponing save to Telegram.")
+                        return
+                except Exception as ex:
+                    log.error(f"Failed to fetch pinned config in save_config: {ex}. Postponing save to Telegram.")
+                    return
+            else:
+                CONFIG_SYNCED_WITH_TELEGRAM = True
+
         # Now save to Telegram pinned message
         token = CONFIG.get("telegram_token")
         chat_id = CONFIG.get("telegram_chat_id")
@@ -279,6 +334,7 @@ def save_config():
                         log.error(f"Failed to send config message to Telegram: {r.text}")
                 except Exception as ex:
                     log.error(f"Error sending new config message: {ex}")
+
     except Exception as e:
         log.warning(f"Could not save config to file (normal in ephemeral environments): {e}")
 
@@ -1616,9 +1672,17 @@ def telegram_polling_loop():
                         if not message:
                             continue
                             
+                        # Ignore messages from bots (including ourselves) to prevent loops and fake authorization failures
+                        if message.get("from", {}).get("is_bot"):
+                            continue
+                            
+                        text = message.get("text", "").strip()
+                        # Ignore service notifications, media, or other empty messages
+                        if not text:
+                            continue
+                            
                         chat_id = message["chat"]["id"]
                         sender_id = message.get("from", {}).get("id")
-                        text = message.get("text", "").strip()
                         
                         # SECURITY: Verify Sender is the Authorized Bot Owner
                         with CONFIG_LOCK:
