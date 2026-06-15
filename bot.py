@@ -30,8 +30,9 @@ import re
 import html
 import concurrent.futures
 import threading
+import hashlib
 from datetime import datetime
-from flask import Flask, request, jsonify
+from flask import Flask, request, jsonify, redirect
 
 # ─────────────────────────────────────────────
 # Character Encoding & Logging Configuration
@@ -56,6 +57,7 @@ CONFIG_FILE = "config.json"
 CONFIG = {}
 CONFIG_LOCK = threading.Lock()
 SCRAPER_RUNNING_LOCK = threading.Lock()
+CONFIG_MESSAGE_ID = None
 
 DEFAULT_CONFIG = {
     "whatsapp_number": "+91XXXXXXXXXX",
@@ -122,7 +124,7 @@ def load_env_file():
 
 def load_config():
     """Load config from config.json, merge with defaults, prioritize env vars. Thread-safe."""
-    global CONFIG
+    global CONFIG, CONFIG_MESSAGE_ID
     load_env_file()
     
     loaded_config = {}
@@ -167,9 +169,37 @@ def load_config():
             CONFIG["cron_token"] = new_token
             log.info(f"Generated secure ephemeral CRON_TOKEN for this session: {new_token}")
 
+    # Fetch from Telegram pinned message and merge
+    token = CONFIG.get("telegram_token")
+    chat_id = CONFIG.get("telegram_chat_id")
+    if token and chat_id and "YOUR_TELEGRAM" not in str(token) and "YOUR_TELEGRAM" not in str(chat_id):
+        try:
+            url = f"https://api.telegram.org/bot{token}/getChat?chat_id={chat_id}"
+            r = requests.get(url, timeout=10)
+            if r.status_code == 200:
+                res = r.json()
+                if res.get("ok"):
+                    pinned = res.get("result", {}).get("pinned_message")
+                    if pinned:
+                        text = pinned.get("text") or ""
+                        if text.startswith("⚙️ [BOTCONFIG_STATE]"):
+                            json_str = text.replace("⚙️ [BOTCONFIG_STATE]", "").strip()
+                            try:
+                                pinned_config = json.loads(json_str)
+                                with CONFIG_LOCK:
+                                    for k, v in pinned_config.items():
+                                        CONFIG[k] = v
+                                CONFIG_MESSAGE_ID = pinned.get("message_id")
+                                log.info(f"Loaded config from Telegram pinned message (ID: {CONFIG_MESSAGE_ID}).")
+                            except Exception as ex:
+                                log.error(f"Error parsing JSON from Telegram pinned message: {ex}")
+        except Exception as e:
+            log.error(f"Error fetching Telegram pinned message: {e}")
+
 
 def save_config():
     """Save config.json back to disk without exposing sensitive keys. Thread-safe."""
+    global CONFIG_MESSAGE_ID
     try:
         clean_config = {}
         with CONFIG_LOCK:
@@ -192,8 +222,73 @@ def save_config():
         with open(CONFIG_FILE, "w", encoding="utf-8") as f:
             json.dump(clean_config, f, indent=2)
         log.info("Configuration saved successfully (sensitive keys excluded).")
+        
+        # Now save to Telegram pinned message
+        token = CONFIG.get("telegram_token")
+        chat_id = CONFIG.get("telegram_chat_id")
+        
+        if token and chat_id and "YOUR_TELEGRAM" not in str(token) and "YOUR_TELEGRAM" not in str(chat_id):
+            message_text = f"⚙️ [BOTCONFIG_STATE]\n{json.dumps(clean_config, indent=2)}"
+            
+            if CONFIG_MESSAGE_ID:
+                # Edit existing message
+                url = f"https://api.telegram.org/bot{token}/editMessageText"
+                payload = {
+                    "chat_id": chat_id,
+                    "message_id": CONFIG_MESSAGE_ID,
+                    "text": message_text
+                }
+                try:
+                    r = requests.post(url, json=payload, timeout=10)
+                    if r.status_code == 200 and r.json().get("ok"):
+                        log.info(f"Telegram pinned message (ID: {CONFIG_MESSAGE_ID}) edited successfully.")
+                    else:
+                        log.warning(f"Failed to edit Telegram pinned message (status: {r.status_code}): {r.text}. Retrying by sending a new message.")
+                        CONFIG_MESSAGE_ID = None  # Reset to send a new message
+                except Exception as ex:
+                    log.error(f"Error editing Telegram config message: {ex}")
+                    CONFIG_MESSAGE_ID = None
+            
+            if not CONFIG_MESSAGE_ID:
+                # Send new message
+                url = f"https://api.telegram.org/bot{token}/sendMessage"
+                payload = {
+                    "chat_id": chat_id,
+                    "text": message_text
+                }
+                try:
+                    r = requests.post(url, json=payload, timeout=10)
+                    if r.status_code == 200 and r.json().get("ok"):
+                        new_msg_id = r.json().get("result", {}).get("message_id")
+                        CONFIG_MESSAGE_ID = new_msg_id
+                        log.info(f"Sent new config message to Telegram (ID: {new_msg_id}).")
+                        
+                        # Pin the message
+                        pin_url = f"https://api.telegram.org/bot{token}/pinChatMessage"
+                        pin_payload = {
+                            "chat_id": chat_id,
+                            "message_id": new_msg_id,
+                            "disable_notification": True
+                        }
+                        pin_r = requests.post(pin_url, json=pin_payload, timeout=10)
+                        if pin_r.status_code == 200 and pin_r.json().get("ok"):
+                            log.info(f"Pinned config message (ID: {new_msg_id}) successfully.")
+                        else:
+                            log.error(f"Failed to pin config message: {pin_r.text}")
+                    else:
+                        log.error(f"Failed to send config message to Telegram: {r.text}")
+                except Exception as ex:
+                    log.error(f"Error sending new config message: {ex}")
     except Exception as e:
         log.warning(f"Could not save config to file (normal in ephemeral environments): {e}")
+
+
+def clear_notified_deals():
+    """Clears the notified deals cache. Thread-safe."""
+    with CONFIG_LOCK:
+        CONFIG["notified_deals"] = []
+    save_config()
+    log.info("Midnight notified deals cache cleared successfully.")
 
 
 # Initialize Config
@@ -463,6 +558,17 @@ def start_dynamic_metadata_loop():
             time.sleep(24 * 3600)
     t = threading.Thread(target=loop, daemon=True)
     t.start()
+
+
+def get_deal_hash(deal: dict) -> str:
+    """Generate a 12-character MD5 hash of a deal for normalization/de-duplication."""
+    name = str(deal.get("name") or "").lower().strip()
+    country = str(deal.get("country") or "").lower().strip()
+    price_val = deal.get("price_value") or 0.0
+    price_str = f"{float(price_val):.2f}"
+    
+    data_str = f"{name}||{country}||{price_str}"
+    return hashlib.md5(data_str.encode('utf-8')).hexdigest()[:12]
 
 
 # ─────────────────────────────────────────────
@@ -935,6 +1041,9 @@ def get_discount_markup() -> dict:
 def get_interval_markup() -> dict:
     curr = CONFIG.get("check_interval_minutes", 60)
     options = [
+        (1, "1 Min"),
+        (5, "5 Mins"),
+        (10, "10 Mins"),
         (15, "15 Mins"),
         (30, "30 Mins"),
         (60, "1 Hour"),
@@ -1391,8 +1500,8 @@ def handle_callback_query(callback_query: dict):
         save_config()
         
         # Reset scheduler dynamically
-        schedule.clear()
-        schedule.every(val).minutes.do(run_monitoring)
+        schedule.clear("deals_check")
+        schedule.every(val).minutes.do(run_monitoring).tag("deals_check")
         log.info(f"⏰ Rescheduled deals checking interval dynamically to {val} minutes.")
         
         edit_telegram_message(chat_id, message_id, "⏱️ <b>Configure Deals Check Interval</b>\nSelect how frequently the bot should run scraping checks:", get_interval_markup())
@@ -1489,8 +1598,10 @@ def telegram_polling_loop():
                             chat_id = callback_query["message"]["chat"]["id"]
                             
                             # SECURITY: Verify Sender is the Authorized Bot Owner
-                            allowed_user_id = CONFIG.get("telegram_user_id")
-                            if allowed_user_id and str(sender_id) != str(allowed_user_id):
+                            with CONFIG_LOCK:
+                                allowed_user_id = CONFIG.get("telegram_user_id")
+                            allowed_ids = [uid.strip() for uid in str(allowed_user_id or "").split(",") if uid.strip()]
+                            if allowed_ids and str(sender_id) not in allowed_ids:
                                 log.warning(f"Rejected Telegram callback query from unauthorized user ID: {sender_id}")
                                 answer_callback_query(callback_query["id"], "❌ Access Denied: Unauthorized User ID.", show_alert=True)
                                 continue
@@ -1510,15 +1621,16 @@ def telegram_polling_loop():
                         text = message.get("text", "").strip()
                         
                         # SECURITY: Verify Sender is the Authorized Bot Owner
-                        allowed_user_id = CONFIG.get("telegram_user_id")
-                        if allowed_user_id:
-                            if str(sender_id) != str(allowed_user_id):
-                                log.warning(f"Rejected Telegram command from unauthorized user ID: {sender_id}")
-                                send_telegram_text(
-                                    f"❌ <b>Access Denied</b>\nYour Telegram User ID (<code>{sender_id}</code>) is not authorized.",
-                                    chat_id=chat_id
-                                )
-                                continue
+                        with CONFIG_LOCK:
+                            allowed_user_id = CONFIG.get("telegram_user_id")
+                        allowed_ids = [uid.strip() for uid in str(allowed_user_id or "").split(",") if uid.strip()]
+                        if allowed_ids and str(sender_id) not in allowed_ids:
+                            log.warning(f"Rejected Telegram command from unauthorized user ID: {sender_id}")
+                            send_telegram_text(
+                                f"❌ <b>Access Denied</b>\nYour Telegram User ID (<code>{sender_id}</code>) is not authorized.",
+                                chat_id=chat_id
+                            )
+                            continue
                                 
                         reply, markup = handle_telegram_command(text)
                         send_telegram_text(reply, chat_id=chat_id, reply_markup=markup)
@@ -1635,7 +1747,7 @@ def run_monitoring():
                 
             deal["discount_pct"] = discount_pct
             
-            deal_id = f"{deal['name']}_{deal['country']}_{deal['price_value']}"
+            deal_id = get_deal_hash(deal)
             if deal_id in notified:
                 continue
                 
@@ -1708,7 +1820,8 @@ def enforce_https():
     proto = request.headers.get("X-Forwarded-Proto")
     if proto and proto.lower() != "https":
         if not (request.host.startswith("localhost") or request.host.startswith("127.0.0.1")):
-            return jsonify({"error": "HTTPS Required"}), 403
+            url = request.url.replace("http://", "https://", 1)
+            return redirect(url, code=301)
 
 
 @app.route("/status", methods=["GET"])
@@ -1738,6 +1851,7 @@ def status():
         channel_whatsapp = CONFIG.get("channel_whatsapp", True)
         channel_telegram = CONFIG.get("channel_telegram", True)
         
+    usd_to_inr = rates.get("INR", 95.18)
     return jsonify({
         "status": "running",
         "notifications_enabled": notifications_enabled,
@@ -1755,7 +1869,13 @@ def status():
         },
         "check_interval_minutes": interval,
         "tracked_deals_cache": cache_len,
-        "usd_to_inr_rate": rates.get("INR", 95.18),
+        "usd_to_inr_rate": usd_to_inr,
+        "conversion_rates_to_inr": {
+            "CAD": round(usd_to_inr / rates.get("CAD", 1.40), 4) if rates.get("CAD") else 0.0,
+            "GBP": round(usd_to_inr / rates.get("GBP", 0.745), 4) if rates.get("GBP") else 0.0,
+            "EUR": round(usd_to_inr / rates.get("EUR", 0.863), 4) if rates.get("EUR") else 0.0,
+            "AUD": round(usd_to_inr / rates.get("AUD", 1.42), 4) if rates.get("AUD") else 0.0
+        },
         "uptime": uptime_str,
         "last_check_time": last_check_str,
         "last_check_duration_seconds": round(SCRAPER_STATS["last_check_duration"], 2),
@@ -1846,7 +1966,8 @@ def start_scheduler():
     def run_schedule():
         with CONFIG_LOCK:
             interval = CONFIG.get("check_interval_minutes", 60)
-        schedule.every(interval).minutes.do(run_monitoring)
+        schedule.every(interval).minutes.do(run_monitoring).tag("deals_check")
+        schedule.every().day.at("00:00").do(clear_notified_deals).tag("midnight_cleanup")
         log.info(f"⏰ Scheduler active. Checking deals every {interval} minutes.")
         while True:
             schedule.run_pending()
